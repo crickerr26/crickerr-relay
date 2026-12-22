@@ -31,6 +31,10 @@ app.use(express.json());
 
 const sessions = new Map();
 
+// Each 1080p stream costs nearly twice the CPU of a 720p one. Past this many,
+// new ones go out in 720p so a busy match day doesn't stall everybody.
+const MAX_1080 = Number(process.env.MAX_1080 || 2);
+
 // ── Health check ────────────────────────────────────────────────────────────
 app.get('/', (req, res) => {
     res.json({
@@ -119,6 +123,10 @@ wss.on('connection', (ws) => {
                 sessions.delete(matchId);
             }
 
+            const running1080 = [...sessions.values()].filter(p => p.quality === 1080).length;
+            const quality = msg.quality === 1080 && running1080 < MAX_1080 ? 1080 : 720;
+            const bitrate = quality === 1080 ? 5000 : 2500;
+
             /**
              * FFmpeg v2 pipeline — professional streaming config
              *
@@ -136,7 +144,7 @@ wss.on('connection', (ws) => {
              *   -analyzeduration / -probesize   Short probe so FFmpeg starts fast (live)
              *
              * VIDEO:
-             *   libx264 baseline 3.1 yuv420p — Facebook FLV requirement
+             *   libx264 baseline yuv420p, level 3.1 at 720p and 4.0 at 1080p — Facebook FLV requirement
              *   CBR (minrate=maxrate=bitrate) — stable RTMP bitrate, no pumping
              *   g=60 keyint_min=60 sc_threshold=0 — 2s GOP, required by FB
              *
@@ -166,15 +174,14 @@ wss.on('connection', (ws) => {
                 '-preset', 'veryfast',
                 '-tune', 'zerolatency',
                 '-profile:v', 'baseline',
-                '-level', '3.1',
+                '-level', quality === 1080 ? '4.0' : '3.1',
                 '-pix_fmt', 'yuv420p',
-                // 720p is what baseline 3.1 at 2.5 Mbps can carry, and takes less than half the CPU of 1080p
-                '-vf', 'scale=-2:min(720\\,ih)',
+                '-vf', `scale=-2:min(${quality}\\,ih)`,
                 '-r', '30',
-                '-b:v', '2500k',
-                '-maxrate', '2500k',
-                '-minrate', '2500k',
-                '-bufsize', '5000k',
+                '-b:v', `${bitrate}k`,
+                '-maxrate', `${bitrate}k`,
+                '-minrate', `${bitrate}k`,
+                '-bufsize', `${bitrate * 2}k`,
                 '-g', '60',
                 '-keyint_min', '60',
                 '-sc_threshold', '0',
@@ -195,6 +202,7 @@ wss.on('connection', (ws) => {
             ];
 
             const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+            proc.quality = quality;
             ffmpeg = proc;
             sessions.set(matchId, proc);
             streaming = true;
@@ -241,7 +249,7 @@ wss.on('connection', (ws) => {
                 preReadyBytes  = 0;
             }
 
-            send({ type: 'ready' });
+            send({ type: 'ready', quality });
             console.log(`[${matchId}] Sent ready signal to broadcaster`);
             return;
         }
