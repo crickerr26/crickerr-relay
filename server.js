@@ -24,7 +24,13 @@ const cors      = require('cors');
 
 const app    = express();
 const server = http.createServer(app);
-const wss    = new WebSocket.Server({ server, maxPayload: 16 * 1024 * 1024 }); // 16MB max frame
+const wss    = new WebSocket.Server({ noServer: true, maxPayload: 16 * 1024 * 1024 }); // 16MB max frame
+const voice  = require('./voice');
+
+server.on('upgrade', (req, socket, head) => {
+    const target = req.url.startsWith('/voice') ? voice.wss : wss;
+    target.handleUpgrade(req, socket, head, ws => target.emit('connection', ws, req));
+});
 
 app.use(cors());
 app.use(express.json());
@@ -43,6 +49,8 @@ app.get('/', (req, res) => {
         sessions: sessions.size
     });
 });
+
+app.get('/voice/status', (req, res) => res.json({ on: voice.isOn(String(req.query.match || '')) }));
 
 // ── WebSocket heartbeat (keeps Railway from killing idle sockets) ───────────
 function heartbeat() { this.isAlive = true; }
