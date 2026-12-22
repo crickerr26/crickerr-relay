@@ -69,6 +69,11 @@ wss.on('connection', (ws) => {
         }
     };
 
+    // A phone that reconnects has already replaced this entry with its new stream.
+    const releaseSession = (proc) => {
+        if (proc && sessions.get(matchId) === proc) sessions.delete(matchId);
+    };
+
     const writeChunkToFfmpeg = (chunk) => {
         if (streaming && ffmpeg && ffmpeg.stdin.writable) {
             try { ffmpeg.stdin.write(chunk); }
@@ -120,10 +125,13 @@ wss.on('connection', (ws) => {
              * INPUT (critical — this is what was broken in v1):
              *   -f matroska                     Auto-handles WebM (subset of Matroska)
              *                                   and any codec inside (VP8/VP9/H264 + Opus)
-             *   -fflags +genpts+nobuffer        Synthesize PTS for MediaRecorder fragments
-             *                                   that don't carry proper timestamps
-             *   -use_wallclock_as_timestamps 1  Use server clock — MediaRecorder PTS drifts
-             *                                   badly and FFmpeg will stall otherwise
+             *   -fflags +genpts                 Fills in timestamps MediaRecorder leaves out.
+             *                                   No nobuffer: it discards the packets read while
+             *                                   probing, and with them the only keyframe, so
+             *                                   the decoder rejected every frame that followed.
+             *                                   No wallclock timestamps: video arrives in
+             *                                   one-second bursts, which that squeezed into the
+             *                                   moment they landed.
              *   -thread_queue_size 1024         Absorb bursty WebSocket writes without dropping
              *   -analyzeduration / -probesize   Short probe so FFmpeg starts fast (live)
              *
@@ -145,13 +153,12 @@ wss.on('connection', (ws) => {
                 '-loglevel', 'warning',
 
                 // Input handling
-                '-fflags', '+genpts+nobuffer+discardcorrupt',
-                '-flags', 'low_delay',
-                '-use_wallclock_as_timestamps', '1',
+                '-fflags', '+genpts+discardcorrupt',
                 '-thread_queue_size', '1024',
                 '-analyzeduration', '1000000',
                 '-probesize', '1000000',
-                '-f', 'matroska',
+                // iPhones without WebM recording send fragmented MP4 instead
+                '-f', msg.container === 'mp4' ? 'mov' : 'matroska',
                 '-i', 'pipe:0',
 
                 // Video re-encode
@@ -161,6 +168,8 @@ wss.on('connection', (ws) => {
                 '-profile:v', 'baseline',
                 '-level', '3.1',
                 '-pix_fmt', 'yuv420p',
+                // 720p is what baseline 3.1 at 2.5 Mbps can carry, and takes less than half the CPU of 1080p
+                '-vf', 'scale=-2:min(720\\,ih)',
                 '-r', '30',
                 '-b:v', '2500k',
                 '-maxrate', '2500k',
@@ -185,8 +194,9 @@ wss.on('connection', (ws) => {
                 rtmpsTarget
             ];
 
-            ffmpeg = spawn('ffmpeg', ffmpegArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
-            sessions.set(matchId, ffmpeg);
+            const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
+            ffmpeg = proc;
+            sessions.set(matchId, proc);
             streaming = true;
 
             ffmpeg.stdin.on('error', (err) => {
@@ -206,7 +216,7 @@ wss.on('connection', (ws) => {
 
             ffmpeg.on('close', (code) => {
                 console.log(`[${matchId}] FFmpeg exited with code ${code}`);
-                sessions.delete(matchId);
+                releaseSession(proc);
                 streaming = false;
                 if (code !== 0 && code !== 255 && lastFfmpegError) {
                     send({ type: 'error', message: `FFmpeg: ${lastFfmpegError}` });
@@ -255,7 +265,7 @@ wss.on('connection', (ws) => {
                 setTimeout(() => { try { ffmpeg.kill('SIGTERM'); } catch {} }, 2000);
             }
             streaming = false;
-            sessions.delete(matchId);
+            releaseSession(ffmpeg);
             send({ type: 'stopped' });
             return;
         }
@@ -267,7 +277,7 @@ wss.on('connection', (ws) => {
             try { ffmpeg.stdin.end(); } catch {}
             try { ffmpeg.kill('SIGTERM'); } catch {}
         }
-        sessions.delete(matchId);
+        releaseSession(ffmpeg);
     });
 
     ws.on('error', (err) => {
